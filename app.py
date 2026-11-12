@@ -24,38 +24,19 @@ def run_dummy_server():
 
 TOKEN = os.environ.get("DISCORD_TOKEN")  
 
-# 💡 未來日期排程（死寫在程式碼中，題目絕對不會亂掉）
+# 💡 每月基準密碼設定表：只需填寫「YYYY-MM」與該月最長那一天的完整密碼
+# 程式會自動依照密碼長度，從第 1 天排到最後 1 天（每月 x 日自動取最後 x 碼）
+MONTHLY_BASE_TONES = {
+    "2026-11": "322411431241213424323144231123",   # 共 30 碼 -> 自動生成 11/01 ~ 11/30
+    "2026-12": "1234123412341234123412341234123",  # 共 31 碼 -> 自動生成 12/01 ~ 12/31 (範例，請替換成你的密碼)
+    "2027-01": "4321432143214321432143214321432",  # 共 31 碼 -> 自動生成 01/01 ~ 01/31 (範例，請替換成你的密碼)
+}
+
+# 自動將上方所有月份展開成每日排程字典
 MY_SCHEDULED_TONES = {
-    "2026-11-01": "3",    
-    "2026-11-02": "23",   
-    "2026-11-03": "123",   
-    "2026-11-04": "1123",   
-    "2026-11-05": "31123",   
-    "2026-11-06": "231123",   
-    "2026-11-07": "4231123",   
-    "2026-11-08": "44231123",   
-    "2026-11-09": "144231123",   
-    "2026-11-10": "3144231123",   
-    "2026-11-11": "23144231123",   
-    "2026-11-12": "323144231123",   
-    "2026-11-13": "4323144231123",   
-    "2026-11-14": "24323144231123",   
-    "2026-11-15": "424323144231123",   
-    "2026-11-16": "3424323144231123",   
-    "2026-11-17": "13424323144231123",   
-    "2026-11-18": "213424323144231123",   
-    "2026-11-19": "1213424323144231123",   
-    "2026-11-20": "41213424323144231123",   
-    "2026-11-21": "241213424323144231123",   
-    "2026-11-22": "1241213424323144231123",   
-    "2026-11-23": "31241213424323144231123",   
-    "2026-11-24": "431241213424323144231123",   
-    "2026-11-25": "1431241213424323144231123",   
-    "2026-11-26": "11431241213424323144231123",   
-    "2026-11-27": "411431241213424323144231123",   
-    "2026-11-28": "2411431241213424323144231123",   
-    "2026-11-29": "22411431241213424323144231123",   
-    "2026-11-30": "322411431241213424323144231123", 
+    f"{ym}-{day:02d}": full_tone[-day:]
+    for ym, full_tone in MONTHLY_BASE_TONES.items()
+    for day in range(1, len(full_tone) + 1)
 }
 
 if os.environ.get("RENDER"):
@@ -123,57 +104,68 @@ def convert_chinese_to_tone_code(text):
     return tone_code
 # 第二部分：自動跨日任務、斜線指令（含頻道管理員特權加分指令）、訊息監聽與啟動設定
 
-# ─── 自動跨日結算任務 ───
+# ─── 自動跨日結算任務 (保留 00:00 準點 + 合併訊息 + 429 自動重試) ───
 @tasks.loop(time=time(hour=0, minute=0, tzinfo=TAIPEI_TZ))
 async def midnight_scheduler():
     now = datetime.now(TAIPEI_TZ)
     yesterday_str = (now - timedelta(days=1)).strftime("%Y-%m-%d")
     today_str = now.strftime("%Y-%m-%d")
     
+    # 1. 先加鎖讀取昨日分數並立刻歸零，確保 00:00:01 的新留言不會算進昨天
     async with db_lock:
         db_data = load_all_data()
+        channels_to_announce = []
         
         for channel_id_str, config in list(db_data.items()):
             if not isinstance(config, dict) or not config.get("enabled", False):
                 continue
                 
-            channel = bot.get_channel(int(channel_id_str))
-            if not channel:
-                continue
-                
-            try:
-                scores = config.get("scores", {})
-                embed_end = discord.Embed(
-                    title=f"🏆 【{yesterday_str}】今日聲調造句挑戰 ｜ 最終榮譽榜 🏆",
-                    description="昨天的挑戰已經結束！以下是最終勝出的前 10 名大師：\n───────────────────",
-                    color=0xf1c40f
-                )
-                if scores:
-                    # 💡 【修正核心】x 是 (user_id, info)，所以要用 x[1]["correct"] 才能正確取得分數！
-                    sorted_stats = sorted(scores.items(), key=lambda x: x[1].get("correct", 0), reverse=True)
-                    leaderboard_text = ""
-                    for index, (user_id, info) in enumerate(sorted_stats[:10], start=1):
-                        leaderboard_text += f"🥇 第 {index} 名 ｜ {info.get('name', '未知用戶')} ── 💥 成功觸發 **{info.get('correct', 0)}** 次！\n"
-                    embed_end.description += f"\n{leaderboard_text}"
-                else:
-                    embed_end.description += "\n😭 昨天竟然沒有人挑戰成功，大家都太害羞了！"
-                
-                await channel.send(embed=embed_end)
-                
-                db_data[channel_id_str]["scores"] = {}
-                
-                if today_str in MY_SCHEDULED_TONES:
-                    target_tone = MY_SCHEDULED_TONES[today_str]
-                    embed_start = discord.Embed(
-                        title="🚨 全新一日！今日指定聲調造句挑戰開始！",
-                        description=f"全新的一天開始了！今天的目標聲調密碼是：\n\n➡️ **【 {target_tone} 】**\n\n昨日分數已全面歸零，大家快來搶下今天的第一分吧！",
-                        color=0x27ae60
-                    )
-                    await channel.send(embed=embed_start)
-            except Exception as e:
-                print(f"❌ 頻道 [{channel_id_str}] 跨日自動結算發生錯誤: {e}", flush=True)
-                
+            yesterday_scores = config.get("scores", {}).copy()
+            db_data[channel_id_str]["scores"] = {}
+            channels_to_announce.append((channel_id_str, yesterday_scores))
+            
         save_all_data(db_data)
+        
+    # 2. 逐一發送合併後的跨日結算與新題目公告
+    for channel_id_str, scores in channels_to_announce:
+        channel = bot.get_channel(int(channel_id_str))
+        if not channel:
+            continue
+            
+        desc = f"昨天的挑戰已經結束！以下是【{yesterday_str}】最終勝出的前 10 名大師：\n───────────────────\n"
+        if scores:
+            sorted_stats = sorted(scores.items(), key=lambda x: x[1].get("correct", 0), reverse=True)
+            for index, (user_id, info) in enumerate(sorted_stats[:10], start=1):
+                desc += f"🥇 第 {index} 名 ｜ {info.get('name', '未知用戶')} ── 💥 成功觸發 **{info.get('correct', 0)}** 次！\n"
+        else:
+            desc += "😭 昨天竟然沒有人挑戰成功，大家都太害羞了！\n"
+            
+        if today_str in MY_SCHEDULED_TONES:
+            target_tone = MY_SCHEDULED_TONES[today_str]
+            desc += f"\n───────────────────\n🚨 **全新一日！今日指定聲調造句挑戰開始！**\n今天的目標聲調密碼是：\n\n➡️ **【 {target_tone} 】**\n\n昨日分數已全面歸零，大家快來搶下今天的第一分吧！"
+
+        embed = discord.Embed(
+            title="🏆 每日聲調造句挑戰 ｜ 跨日結算與新題目 🏆",
+            description=desc,
+            color=0xf1c40f
+        )
+
+        # 遇到 Cloudflare 429 阻擋時，自動等待 15 秒並重試（最多 5 次）
+        for attempt in range(1, 6):
+            try:
+                await channel.send(embed=embed)
+                await asyncio.sleep(2)
+                break
+            except discord.HTTPException as e:
+                if e.status == 429:
+                    print(f"⚠️ 頻道 [{channel_id_str}] 00:00 遭遇限流，等待 15 秒後進行第 {attempt} 次重試...", flush=True)
+                    await asyncio.sleep(15)
+                else:
+                    print(f"❌ 頻道 [{channel_id_str}] 發生其他 HTTP 錯誤: {e}", flush=True)
+                    break
+            except Exception as e:
+                print(f"❌ 頻道 [{channel_id_str}] 跨日自動結算發生未知錯誤: {e}", flush=True)
+                break
 
 # ─── 斜線指令 ───
 @bot.tree.command(name="listen", description="在此文字頻道開啟每日聲調笑笑偵測功能")
@@ -310,7 +302,9 @@ async def on_message(message):
             
         channel_id_str = str(message.channel.id)
         
-        db_data = load_all_data()
+        async with db_lock:
+            db_data = load_all_data()
+            
         if channel_id_str not in db_data or not isinstance(db_data[channel_id_str], dict) or not db_data[channel_id_str].get("enabled", False):
             return  
             
@@ -366,10 +360,6 @@ async def main():
 
 if __name__ == "__main__":
     try:
-        # 🚨 暴力修復核心：啟動時強制重置並清空壞掉的資料庫檔案
-        print("🧹 正在強制初始化並清空損毀的資料庫檔案...", flush=True)
-        save_all_data({}) 
-        
         asyncio.run(main())
     except KeyboardInterrupt:
         pass
